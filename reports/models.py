@@ -215,9 +215,11 @@ class Newsletter(models.Model):
 
         html = self.render_html()
         sent = 0
-        # Send in batches of 50
-        for i in range(0, len(emails), 50):
-            batch = emails[i : i + 50]
+        self.ultimo_errore = ""
+        # Resend allows max 50 recipients in total (to + cc + bcc): 1 "to" + 49 bcc
+        size = 49
+        for i in range(0, len(emails), size):
+            batch = emails[i : i + size]
             try:
                 resend.Emails.send(
                     {
@@ -229,10 +231,15 @@ class Newsletter(models.Model):
                     }
                 )
                 sent += len(batch)
-            except Exception:
+            except Exception as e:
+                self.ultimo_errore = str(e)
                 logger.exception(
                     "Errore invio newsletter batch %d-%d", i, i + len(batch)
                 )
+
+        if sent == 0:
+            # Nothing delivered: keep as draft so it can be retried
+            return 0
 
         self.stato = "inviata"
         self.data_invio = timezone.now()

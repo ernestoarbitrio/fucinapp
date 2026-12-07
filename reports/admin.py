@@ -169,6 +169,11 @@ class NewsletterAdmin(admin.ModelAdmin):
         for nl in queryset.filter(stato="bozza"):
             sent = nl.invia()
             sent_total += sent
+            if not sent and getattr(nl, "ultimo_errore", ""):
+                messages.error(
+                    request,
+                    f"Errore invio «{nl.oggetto}»: {nl.ultimo_errore}",
+                )
         if sent_total:
             messages.success(
                 request, f"✅ Newsletter inviate a {sent_total} destinatari."
