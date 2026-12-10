@@ -8,7 +8,13 @@ from django.utils.html import format_html, format_html_join
 from tinymce.widgets import TinyMCE
 
 from anagrafica.pdf_utils import genera_pdf_verbale
-from reports.models import Newsletter, Verbale
+from reports.models import (
+    ALLEGATO_MAX_FILES,
+    ALLEGATO_MAX_TOTAL_SIZE,
+    Newsletter,
+    NewsletterAllegato,
+    Verbale,
+)
 
 
 @admin.register(Verbale)
@@ -79,9 +85,40 @@ class NewsletterForm(django_forms.ModelForm):
         }
 
 
+class NewsletterAllegatoFormSet(django_forms.BaseInlineFormSet):
+    def clean(self):
+        super().clean()
+        count = 0
+        total = 0
+        for form in self.forms:
+            if not hasattr(form, "cleaned_data") or form.cleaned_data.get("DELETE"):
+                continue
+            f = form.cleaned_data.get("file")
+            if not f:
+                continue
+            count += 1
+            total += f.size
+        if count > ALLEGATO_MAX_FILES:
+            raise django_forms.ValidationError(
+                f"Massimo {ALLEGATO_MAX_FILES} allegati per newsletter."
+            )
+        if total > ALLEGATO_MAX_TOTAL_SIZE:
+            raise django_forms.ValidationError(
+                f"La dimensione totale degli allegati supera {ALLEGATO_MAX_TOTAL_SIZE // (1024 * 1024)} MB."
+            )
+
+
+class NewsletterAllegatoInline(admin.TabularInline):
+    model = NewsletterAllegato
+    formset = NewsletterAllegatoFormSet
+    fields = ("file",)
+    extra = 1
+
+
 @admin.register(Newsletter)
 class NewsletterAdmin(admin.ModelAdmin):
     form = NewsletterForm
+    inlines = [NewsletterAllegatoInline]
     list_display = (
         "oggetto",
         "destinatari",
@@ -116,6 +153,7 @@ class NewsletterAdmin(admin.ModelAdmin):
             **self.admin_site.each_context(request),
             "newsletter": newsletter,
             "rendered_html": newsletter.render_html(),
+            "allegati": newsletter.allegati.all(),
             "destinatari": destinatari,
             "num_destinatari": destinatari.count(),
             "opts": self.model._meta,
@@ -144,6 +182,7 @@ class NewsletterAdmin(admin.ModelAdmin):
                         "to": [email],
                         "subject": f"[TEST] {newsletter.oggetto}",
                         "html": newsletter.render_html(),
+                        "attachments": newsletter.build_attachments(),
                     }
                 )
                 messages.success(request, f"✅ Email di test inviata a {email}.")

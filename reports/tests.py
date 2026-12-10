@@ -6,11 +6,17 @@ from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.db import IntegrityError
-from django.test import Client, TestCase
+import base64
+import os
+import shutil
+import tempfile
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, TestCase, override_settings
 
 from anagrafica.models import Quota
 from anagrafica.tests import LUIGI, make_socio
-from reports.models import Newsletter, Verbale
+from reports.models import Newsletter, NewsletterAllegato, Verbale
 
 
 def _make_quota(socio, anno, mese):
@@ -239,3 +245,134 @@ class NewsletterAdminTests(TestCase):
         nl.refresh_from_db()
         assert response.status_code == 403
         self.assertEqual(nl.oggetto, "Test")  # unchanged
+
+
+class NewsletterAllegatiTests(TestCase):
+    def setUp(self):
+        self.media = tempfile.mkdtemp()
+        override = override_settings(MEDIA_ROOT=self.media)
+        override.enable()
+        self.addCleanup(override.disable)
+        self.addCleanup(shutil.rmtree, self.media, True)
+        self.client = Client()
+        User.objects.create_superuser("admin", "admin@example.com", "password")
+        self.client.login(username="admin", password="password")
+        self.nl = Newsletter.objects.create(oggetto="T", corpo="<p>x</p>")
+
+    def _allegato(self, name="a.pdf", content=b"data"):
+        return NewsletterAllegato.objects.create(
+            newsletter=self.nl, file=SimpleUploadedFile(name, content)
+        )
+
+    def _post(self, files, nl=None):
+        nl = nl or self.nl
+        data = {
+            "oggetto": nl.oggetto,
+            "corpo": nl.corpo,
+            "destinatari": "tutti",
+            "allegati-TOTAL_FORMS": str(len(files)),
+            "allegati-INITIAL_FORMS": "0",
+            "allegati-MIN_NUM_FORMS": "0",
+            "allegati-MAX_NUM_FORMS": "1000",
+        }
+        for i, f in enumerate(files):
+            data[f"allegati-{i}-file"] = f
+        return self.client.post(f"/admin/reports/newsletter/{nl.pk}/change/", data)
+
+    def test_nome_originale_and_path(self):
+        a = self._allegato("programma.pdf")
+        self.assertEqual(a.nome_originale, "programma.pdf")
+        self.assertIn(f"newsletter_allegati/{self.nl.pk}/", a.file.name)
+
+    def test_inline_upload_ok(self):
+        r = self._post(
+            [SimpleUploadedFile("a.pdf", b"x"), SimpleUploadedFile("b.png", b"y")]
+        )
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(self.nl.allegati.count(), 2)
+
+    def test_rejects_more_than_five(self):
+        files = [SimpleUploadedFile(f"{i}.pdf", b"x") for i in range(6)]
+        r = self._post(files)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.nl.allegati.count(), 0)
+
+    def test_rejects_file_over_5mb(self):
+        r = self._post([SimpleUploadedFile("big.pdf", b"x" * (5 * 1024 * 1024 + 1))])
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.nl.allegati.count(), 0)
+
+    def test_rejects_total_over_10mb(self):
+        size = 4 * 1024 * 1024
+        files = [SimpleUploadedFile(f"{i}.pdf", b"x" * size) for i in range(3)]
+        r = self._post(files)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.nl.allegati.count(), 0)
+
+    def test_rejects_bad_extension(self):
+        r = self._post([SimpleUploadedFile("virus.exe", b"x")])
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.nl.allegati.count(), 0)
+
+    @patch("resend.Emails.send")
+    def test_invia_includes_attachments_every_batch(self, mock_send):
+        self._allegato("a.pdf", b"hello")
+        make_socio(consenso_marketing=True)
+        self.nl.invia()
+        payload = mock_send.call_args[0][0]
+        self.assertEqual(
+            payload["attachments"],
+            [{"filename": "a.pdf", "content": base64.b64encode(b"hello").decode()}],
+        )
+
+    @patch("resend.Emails.send")
+    def test_invia_aborts_when_file_missing(self, mock_send):
+        a = self._allegato()
+        make_socio(consenso_marketing=True)
+        os.remove(a.file.path)
+        self.assertEqual(self.nl.invia(), 0)
+        mock_send.assert_not_called()
+        self.nl.refresh_from_db()
+        self.assertEqual(self.nl.stato, "bozza")
+        self.assertIn("Allegato", self.nl.ultimo_errore)
+
+    @patch("resend.Emails.send")
+    def test_send_test_includes_attachments(self, mock_send):
+        self._allegato("a.pdf", b"hello")
+        self.client.get(f"/admin/reports/newsletter/{self.nl.pk}/send-test/")
+        payload = mock_send.call_args[0][0]
+        self.assertEqual(payload["attachments"][0]["filename"], "a.pdf")
+
+    def test_file_removed_on_allegato_delete(self):
+        a = self._allegato()
+        path = a.file.path
+        self.assertTrue(os.path.exists(path))
+        a.delete()
+        self.assertFalse(os.path.exists(path))
+
+    def test_files_removed_on_newsletter_delete(self):
+        a = self._allegato()
+        path = a.file.path
+        self.nl.delete()
+        self.assertFalse(os.path.exists(path))
+
+    def test_preview_lists_allegati(self):
+        self._allegato("programma.pdf")
+        r = self.client.get(f"/admin/reports/newsletter/{self.nl.pk}/preview/")
+        self.assertContains(r, "programma.pdf")
+
+    def test_sent_newsletter_allegati_not_editable(self):
+        a = self._allegato()
+        Newsletter.objects.filter(pk=self.nl.pk).update(stato="inviata")
+        r = self.client.post(
+            f"/admin/reports/newsletter/{self.nl.pk}/change/",
+            {
+                "allegati-TOTAL_FORMS": "1",
+                "allegati-INITIAL_FORMS": "1",
+                "allegati-0-id": a.pk,
+                "allegati-0-newsletter": self.nl.pk,
+                "allegati-0-DELETE": "on",
+            },
+        )
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.nl.allegati.count(), 1)

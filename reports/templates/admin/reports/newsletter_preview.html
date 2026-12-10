@@ -18,6 +18,15 @@
         {{ rendered_html|safe }}
     </div>
 
+    <h2>Allegati ({{ allegati|length }})</h2>
+    <ul>
+        {% for a in allegati %}
+        <li>{{ a.nome_originale }}</li>
+        {% empty %}
+        <li>Nessun allegato.</li>
+        {% endfor %}
+    </ul>
+
     <h2>Lista destinatari ({{ num_destinatari }})</h2>
     <ul>
         {% for socio in destinatari %}

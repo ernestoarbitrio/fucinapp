@@ -1,4 +1,11 @@
+import base64
+import os
+
+from django.core.exceptions import ValidationError
+from django.core.validators import FileExtensionValidator
 from django.db import models
+from django.db.models.signals import post_delete
+from django.dispatch import receiver
 from django.db.models import UniqueConstraint
 from django.db.models.functions import ExtractYear
 
@@ -193,6 +200,17 @@ class Newsletter(models.Model):
     </div>
 </div></body></html>"""
 
+    def build_attachments(self):
+        """Return the Resend attachments payload (base64). Raises OSError if a file is missing."""
+        attachments = []
+        for allegato in self.allegati.all():
+            with allegato.file.open("rb") as f:
+                content = base64.b64encode(f.read()).decode("ascii")
+            attachments.append(
+                {"filename": allegato.nome_originale, "content": content}
+            )
+        return attachments
+
     def invia(self):
         """Send the newsletter via Resend to all matching recipients."""
         import logging
@@ -216,6 +234,13 @@ class Newsletter(models.Model):
         html = self.render_html()
         sent = 0
         self.ultimo_errore = ""
+        try:
+            attachments = self.build_attachments()
+        except OSError as e:
+            # Abort before sending anything: a partial send cannot be undone
+            self.ultimo_errore = f"Allegato non leggibile: {e}"
+            logger.exception("Errore lettura allegati newsletter %s", self.pk)
+            return 0
         # Resend allows max 50 recipients in total (to + cc + bcc): 1 "to" + 49 bcc
         size = 49
         for i in range(0, len(emails), size):
@@ -228,6 +253,7 @@ class Newsletter(models.Model):
                         "bcc": batch,
                         "subject": self.oggetto,
                         "html": html,
+                        "attachments": attachments,
                     }
                 )
                 sent += len(batch)
@@ -246,3 +272,70 @@ class Newsletter(models.Model):
         self.num_destinatari = sent
         self.save(update_fields=["stato", "data_invio", "num_destinatari"])
         return sent
+
+
+ALLEGATO_MAX_FILES = 5
+ALLEGATO_MAX_FILE_SIZE = 5 * 1024 * 1024
+ALLEGATO_MAX_TOTAL_SIZE = 10 * 1024 * 1024
+ALLEGATO_EXTENSIONS = [
+    "pdf",
+    "jpg",
+    "jpeg",
+    "png",
+    "doc",
+    "docx",
+    "xls",
+    "xlsx",
+    "odt",
+    "ods",
+]
+
+
+def allegato_upload_to(instance, filename):
+    return f"newsletter_allegati/{instance.newsletter_id}/{os.path.basename(filename)}"
+
+
+def validate_allegato_size(f):
+    if f.size > ALLEGATO_MAX_FILE_SIZE:
+        raise ValidationError(
+            f"Il file supera il limite di {ALLEGATO_MAX_FILE_SIZE // (1024 * 1024)} MB."
+        )
+
+
+class NewsletterAllegato(models.Model):
+    newsletter = models.ForeignKey(
+        Newsletter,
+        verbose_name="Newsletter",
+        on_delete=models.CASCADE,
+        related_name="allegati",
+    )
+    file = models.FileField(
+        verbose_name="File",
+        upload_to=allegato_upload_to,
+        validators=[
+            FileExtensionValidator(ALLEGATO_EXTENSIONS),
+            validate_allegato_size,
+        ],
+    )
+    nome_originale = models.CharField(
+        verbose_name="Nome file", max_length=255, editable=False
+    )
+
+    class Meta:
+        verbose_name = "Allegato"
+        verbose_name_plural = "Allegati"
+        ordering = ["pk"]
+
+    def __str__(self):
+        return self.nome_originale or os.path.basename(self.file.name)
+
+    def save(self, *args, **kwargs):
+        if not self.nome_originale and self.file:
+            self.nome_originale = os.path.basename(self.file.name)
+        super().save(*args, **kwargs)
+
+
+@receiver(post_delete, sender=NewsletterAllegato)
+def elimina_file_allegato(sender, instance, **kwargs):
+    if instance.file:
+        instance.file.delete(save=False)
